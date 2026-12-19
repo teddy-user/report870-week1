@@ -1,0 +1,50 @@
+# Tuần 2 · Kiểm thử trên AWS Learner Lab
+
+Thử nghiệm ngày 19/12/2026 ở us-east-1 với 1.000 đơn giả lập. Cùng 2.300 sự kiện sinh từ mã tuần 1 được đưa vào S3 và DynamoDB. Hai ngày và ba ngành hàng tạo thành sáu nhóm. Mỗi nhóm đối chiếu số đơn đã trả tiền, đơn hủy, doanh thu theo cent và sản phẩm bán.
+
+## Kiểm tra nhanh, không cần AWS
+
+Tại thư mục gốc, dùng Python 3.11 ở chế độ mặc định:
+
+```sh
+python week2/dataset.py
+python week2/verify.py
+```
+
+Lệnh đầu tái lập sáu nhóm chuẩn bằng SQLite và Python. Lệnh sau so từng nhóm với dữ liệu xuất từ Lab trong [measurements.json](measurements.json), tính lại trung vị và ước tính chi phí thành phần. Ảnh AWS Console được nộp riêng. Script kiểm tra dữ liệu lưu sẵn không chứng thực nguồn gốc độc lập của ảnh hay dữ liệu.
+
+## Nhật ký kỹ thuật
+
+- [dataset.py](dataset.py) nhập bộ sinh tuần 1. Ngày trong dữ liệu là giả lập. Trên bảng Orders, `order_id` là khóa sự kiện riêng cho mỗi lần phát, `oid` là mã đơn nghiệp vụ. Cách này giữ được cả sự kiện lặp trong luồng INSERT.
+- [lab.py](lab.py) dùng mẫu hạ tầng và SQL ở thư mục gốc. Điều kiện `$path` giới hạn đầu vào của Athena. Ba truy vấn trực tiếp và một truy vấn theo lịch đều trả đúng sáu dòng. Nhãn manual-3, manual-4 đếm cả truy vấn theo lịch ở vị trí thứ hai.
+- [processor.py](processor.py) chọn phiên bản mới nhất trong từng lô tối đa 80 bản ghi. Đọc nhất quán, tính chênh lệch rồi ghi phiên bản và số tổng trong cùng giao dịch, có điều kiện kiểm tra phiên bản trước đó. Nếu có cạnh tranh hoặc giới hạn thông lượng, hàm chờ ngẫu nhiên rồi đọc lại trạng thái.
+- Lượt 1 hết thời gian đợi, chưa có log xử lý. Lượt 2 có 2.220 bản ghi trong các lô hoàn tất, thiếu 80. Lượt 3–5 khớp sau khi sửa xung đột phiên bản, vẫn thấy lỗi phải thực thi lại. Lượt 6–8 xử lý thêm giới hạn tốc độ ghi, cả ba khớp đủ, không có dòng [ERROR]. Trường conflicts đếm số lần thử lại nội bộ gồm cả giới hạn thông lượng.
+- Thời gian nhánh sự kiện từ trước khi phát tới lần đọc nhất quán đầu tiên khớp cả sáu nhóm, gồm truyền dữ liệu, mạng và thăm dò. Ba lượt cuối có trung vị 7.937 ms (7,937 giây). Thời gian Athena tính từ lúc dịch vụ nhận truy vấn trên dữ liệu đã có sẵn. Khoảng từ giờ hẹn đến lúc truy vấn hoàn tất là 46,958 giây trong một lần chạy. Không suy ra tỷ lệ tốc độ giữa các mốc khác nhau.
+
+## Chạy mới trong Lab (có thể phát sinh chi phí)
+
+Chỉ dùng một Lab riêng được cấp quyền. Cần stack tuần 1 đang hoạt động, hai bảng dành riêng cho thí nghiệm, bucket riêng và LabRole. Dùng thông tin phiên tạm thời qua cơ chế cấu hình mặc định của boto3. Không đưa tệp phiên, trạng thái riêng hay ảnh có mã tài khoản lên Git.
+
+```sh
+python -m pip install boto3==1.45.5
+python week2/lab.py setup --state ../trial.json
+python week2/lab.py batch --state ../trial.json
+python week2/lab.py schedule --state ../trial.json
+python week2/lab.py events --state ../trial.json
+```
+
+Đợi qua giờ hẹn UTC và chờ CloudWatch nhận log. Có thể chạy lại lệnh events với cùng tệp trạng thái để có lượt riêng và lặp batch để đo truy vấn trực tiếp. Dùng lần lượt từng lệnh, không chạy đồng thời. Chỉ gọi poll thành công một lần cho lịch. Kết quả chạy mới dùng phiên bản đã sửa nên không cần lặp lại các lỗi cũ.
+
+```sh
+python week2/lab.py poll --state ../trial.json
+python week2/lab.py measure --state ../trial.json
+python week2/lab.py cleanup --state ../trial.json
+```
+
+Lưu ảnh và số đo trước cleanup. Lệnh cuối xóa lịch, kết nối Streams, hàm, log, đối tượng S3 và các dòng DynamoDB của lần thử được định danh trong tệp trạng thái. Giữ nguyên stack tuần 1. Không dùng tệp trạng thái từ bên khác. Lần đo ban đầu dùng vị trí LATEST. Mã tái lập chọn TRIM_HORIZON cùng bộ lọc riêng để tránh bỏ qua sự kiện lúc khởi động.
+
+## Phạm vi chi phí
+
+Dùng [Athena](https://aws.amazon.com/athena/pricing/), [DynamoDB](https://aws.amazon.com/dynamodb/pricing/) và [Lambda](https://aws.amazon.com/lambda/pricing/) để quy đổi đơn vị đã đo. Với nhánh sự kiện, lấy đơn vị ghi đầu vào, đọc và ghi do SDK báo về, lượt thăm dò, số lần gọi và thời gian tính phí Lambda 256 MB. Không bao gồm yêu cầu bị hủy không trả thông số, lưu trữ, nhật ký, thao tác console, dọn dẹp và miễn phí. Nhánh lô chỉ ước tính phần quét Athena. Đây là ước tính thành phần, chưa phải hóa đơn hoặc phép so sánh tổng chi phí.
+
+OpenAI Codex hỗ trợ triển khai, thử nghiệm, xử lý lỗi, xuất số đo và soạn báo cáo.

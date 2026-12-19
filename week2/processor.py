@@ -85,8 +85,9 @@ def handler(event, context):
                 except db.exceptions.TransactionCanceledException as exc:
                     reasons = exc.response.get("CancellationReasons", [])
                     if attempt == 14 or any(r.get("Code") not in
-                            ("None", "ConditionalCheckFailed", "TransactionConflict") for r in reasons):
+                            ("None", "ConditionalCheckFailed", "TransactionConflict",
+                             "ThrottlingError", "ProvisionedThroughputExceeded") for r in reasons):
                         raise
                     usage["conflicts"] += 1
-                    time.sleep(random.uniform(0.02, min(0.9, 0.05 * 2**attempt)))
+                    time.sleep(random.uniform(0.08, min(1.2, 0.25 * 2**attempt)))
     return {"runs": len(groups)}

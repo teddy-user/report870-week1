@@ -17,6 +17,10 @@ parser.add_argument("action", choices=["setup","batch","schedule","poll","events
 parser.add_argument("--state", type=Path, required=True)
 parser.add_argument("--stack", default="Report870-Week1-24110052")
 args = parser.parse_args()
+if not __debug__:
+    raise RuntimeError("Run without -O to retain safety and reconciliation checks")
+if ROOT in args.state.resolve().parents:
+    raise ValueError("Keep private state outside the repository")
 session = boto3.Session(region_name="us-east-1")
 cf, s3, ddb, ath, fn, sched, logs = [session.client(s) for s in
     ("cloudformation","s3","dynamodb","athena","lambda","scheduler","logs")]
@@ -29,8 +33,9 @@ orders, metrics = out["IngestTable"], out["ReportTable"]
 bucket = out["RawPath"].split("/")[2]
 if args.action == "setup":
     assert not args.state.exists()
-    state = dict(name="report870-w2-"+str(int(time.time())), stack=stack["StackId"],
-                 start=int(time.time()*1000), batches=[], runs=[])
+    start = int(time.time()*1000)
+    state = dict(name="report870-w2-"+str(start//1000), stack=stack["StackId"],
+                 start=start, batches=[], runs=[])
 else:
     state = json.loads(args.state.read_text())
     assert state["stack"] == stack["StackId"] and not state.get("cleaned")
@@ -176,7 +181,7 @@ def read_totals(run):
 def events():
     assert fn.get_event_source_mapping(UUID=state["uuid"])["State"]=="Enabled"
     idx = len(state["runs"])+1
-    assert idx <= 5
+    assert idx <= 8
     run = name+"-"+str(idx)
     base = -state["start"]*1000-idx*10000
     # Event IDs are negative and scoped to this experiment, not week 1 business IDs.
@@ -227,6 +232,86 @@ def measure():
             assert run["final_match"] and stats["records"]==len(ROWS) and stats["calls"]>0
         print(run["run"],stats,run["final_match"])
     save()
+
+
+def cleanup():
+    # Only the resources and keys of the selected trial, never the week 1 stack.
+    assert name == "report870-w2-"+str(state["start"]//1000)
+    if state.get("scheduled"):
+        try:
+            schedule_info = sched.get_schedule(Name=name)
+            assert name in schedule_info["Target"]["Input"]
+            sched.delete_schedule(Name=name)
+        except sched.exceptions.ResourceNotFoundException:
+            pass
+    if "uuid" in state:
+        try:
+            info = fn.get_event_source_mapping(UUID=state["uuid"])
+            assert info["FunctionArn"].endswith(":"+name)
+            if info["State"]!="Deleting":
+                fn.delete_event_source_mapping(UUID=state["uuid"])
+            for _ in range(60):
+                time.sleep(2)
+                fn.get_event_source_mapping(UUID=state["uuid"])
+            raise RuntimeError("Mapping still present; retry cleanup")
+        except fn.exceptions.ResourceNotFoundException:
+            pass
+    if state.get("function"):
+        try:
+            info = fn.get_function(FunctionName=name)
+            assert info["Configuration"]["Environment"]["Variables"]["EXPERIMENT"]==name
+            fn.delete_function(FunctionName=name)
+        except fn.exceptions.ResourceNotFoundException:
+            pass
+    print("Triggers and function removed", flush=True)
+    for idx, t in enumerate(state["runs"],1):
+        assert t["run"] == name+"-"+str(idx) and t["base"] == -state["start"]*1000-idx*10000
+    def erase(chunk):
+        table, keys = chunk
+        pending = {table:[{"DeleteRequest":{"Key":k}} for k in keys]}
+        for attempt in range(9):
+            pending = ddb.batch_write_item(RequestItems=pending).get("UnprocessedItems",{})
+            if not pending:
+                return
+            time.sleep(min(3,.1 * 2**attempt))
+        raise RuntimeError("Deletion incomplete")
+    def matching(table):
+        cond, vals = ("experiment = :n",{":n":dump(name)}) if table==orders else (
+            "begins_with(pk, :prefix)",{":prefix":dump(name+"-")})
+        attrs = ["order_id"] if table==orders else ["pk","sk"]
+        allowed = {v for r in state["runs"] for v in (r["run"],r["run"]+"#state")}
+        found = []
+        for page in ddb.get_paginator("scan").paginate(TableName=table,ConsistentRead=True,
+                FilterExpression=cond, ExpressionAttributeValues=vals,ProjectionExpression=",".join(attrs)):
+            for k in page["Items"]:
+                if table==metrics and load(k["pk"]) not in allowed:
+                    continue
+                found.append(k)
+        return found
+    for table in (orders,metrics):
+        keys = matching(table)
+        with futures.ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(erase,[(table,keys[j:j+25]) for j in range(0,len(keys),25)]))
+        assert not matching(table)
+        print("Deleted trial rows",len(keys), flush=True)
+    if "bytes" in state:
+        s3.delete_object(Bucket=bucket,Key=key)
+    prefix = output.split("/",3)[3]
+    assert prefix == "athena-results/"+name+"/"
+    objects = s3.list_objects_v2(Bucket=bucket,Prefix=prefix).get("Contents",[])
+    if objects:
+        result = s3.delete_objects(Bucket=bucket,Delete={"Objects":[{"Key":o["Key"]} for o in objects]})
+        assert not result.get("Errors")
+    assert not s3.list_objects_v2(Bucket=bucket,Prefix=prefix)["KeyCount"]
+    assert not s3.list_objects_v2(Bucket=bucket,Prefix=key)["KeyCount"]
+    if state.get("function"):
+        try:
+            logs.delete_log_group(logGroupName="/aws/lambda/"+name)
+        except logs.exceptions.ResourceNotFoundException:
+            pass
+    state["cleaned"] = True
+    save()
+    print("Trial cleaned")
 
 
 if __name__ == "__main__":

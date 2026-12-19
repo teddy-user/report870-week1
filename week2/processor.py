@@ -1,6 +1,8 @@
 """DynamoDB Streams consumer for immutable, uniquely numbered order events."""
 import json
 import os
+import random
+import time
 from collections import defaultdict
 import boto3
 from boto3.dynamodb.types import TypeSerializer, TypeDeserializer
@@ -24,7 +26,7 @@ def contribution(row):
     return [paid, int(row["status"] == "CANCELLED"), paid * row["cents"], paid * row["items"]]
 
 
-def apply(run, events):
+def apply(run, events, usage):
     # Day and category are immutable. Duplicate versions have identical content.
     newest = {}
     for e in events:
@@ -34,6 +36,7 @@ def apply(run, events):
     keys = [encode(dict(pk=run + "#state", sk=oid)) for oid in newest]
     res = db.batch_get_item(RequestItems={table: {"Keys": keys, "ConsistentRead": True}},
                             ReturnConsumedCapacity="TOTAL")
+    usage["reads"] += sum(x["CapacityUnits"] for x in res["ConsumedCapacity"])
     if res.get("UnprocessedKeys"):
         raise RuntimeError("Incomplete state read; retry the batch")
     before = {x["sk"]: x for x in map(decode, res["Responses"][table])}
@@ -59,7 +62,7 @@ def apply(run, events):
     # At most 80 distinct order states and 6 aggregate items, committed together.
     write = db.transact_write_items(TransactItems=tx, ReturnConsumedCapacity="TOTAL") if tx else {}
     units = lambda r: sum(v["CapacityUnits"] for v in r.get("ConsumedCapacity", []))
-    print("REPORT870", json.dumps(dict(run=run, records=len(events), reads=units(res), writes=units(write))))
+    print("REPORT870", json.dumps(dict(run=run, records=len(events), writes=units(write), **usage)))
 
 
 def handler(event, context):
@@ -72,5 +75,18 @@ def handler(event, context):
         groups[item["run"]].append(item)
     for run, rows in groups.items():
         for i in range(0, len(rows), 80):
-            apply(run, rows[i:i+80])
+            # Different stream shards can update the same order or aggregate.
+            # Re-read after a conflicting transaction; never reuse stale deltas.
+            usage = {"reads": 0, "conflicts": 0}
+            for attempt in range(15):
+                try:
+                    apply(run, rows[i:i+80], usage)
+                    break
+                except db.exceptions.TransactionCanceledException as exc:
+                    reasons = exc.response.get("CancellationReasons", [])
+                    if attempt == 14 or any(r.get("Code") not in
+                            ("None", "ConditionalCheckFailed", "TransactionConflict") for r in reasons):
+                        raise
+                    usage["conflicts"] += 1
+                    time.sleep(random.uniform(0.02, min(0.9, 0.05 * 2**attempt)))
     return {"runs": len(groups)}

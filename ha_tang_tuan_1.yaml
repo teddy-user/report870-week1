@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Topic 870 - isolated foundation for the two order report paths
+Parameters:
+  LabVpc:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing lab VPC to check. No network changes.
+  ExistingLabRole:
+    Type: String
+    Default: LabRole
+    AllowedValues: [LabRole]
+    Description: Reference for later Lambda integration. Does not grant permissions.
+Rules:
+  LearnerLabRegion:
+    Assertions:
+      - Assert:
+          Fn::Contains:
+            - [us-east-1, us-west-2]
+            - Ref: AWS::Region
+        AssertDescription: Use only the two allowed Learner Lab regions.
+Resources:
+  ReportBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireQueryResults
+            Prefix: athena-results/
+            Status: Enabled
+            ExpirationInDays: 7
+      Tags:
+        - {Key: Project, Value: BatchVsEventReports}
+        - {Key: Owner, Value: '24110052'}
+  Catalog:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: report870_24110052
+        Description: Week 1 order event data
+  RawOrders:
+    Type: AWS::Glue::Table
+    Properties:
+      DatabaseName: !Ref Catalog
+      CatalogId: !Ref AWS::AccountId
+      TableInput:
+        Name: raw_orders
+        TableType: EXTERNAL_TABLE
+        Parameters: {classification: json, EXTERNAL: 'TRUE'}
+        StorageDescriptor:
+          Location: !Sub 's3://${ReportBucket}/raw/orders/'
+          InputFormat: org.apache.hadoop.mapred.TextInputFormat
+          OutputFormat: org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat
+          SerdeInfo:
+            SerializationLibrary: org.openx.data.jsonserde.JsonSerDe
+          Columns:
+            - {Name: order_id, Type: bigint}
+            - {Name: ver, Type: int}
+            - {Name: order_day, Type: string}
+            - {Name: category, Type: string}
+            - {Name: order_status, Type: string}
+            - {Name: cents, Type: bigint}
+            - {Name: items, Type: int}
+            - {Name: event_utc, Type: string}
+  Orders:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: order_id, AttributeType: N}
+      KeySchema:
+        - {AttributeName: order_id, KeyType: HASH}
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      Tags:
+        - {Key: Project, Value: BatchVsEventReports}
+        - {Key: Owner, Value: '24110052'}
+  Metrics:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      Tags:
+        - {Key: Project, Value: BatchVsEventReports}
+        - {Key: Owner, Value: '24110052'}
+Outputs:
+  Region:
+    Value: !Ref AWS::Region
+  Account:
+    Value: !Ref AWS::AccountId
+  Vpc:
+    Value: !Ref LabVpc
+  RoleReference:
+    Value: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ExistingLabRole}'
+  RawPath:
+    Value: !Sub 's3://${ReportBucket}/raw/orders/'
+  QueryResults:
+    Value: !Sub 's3://${ReportBucket}/athena-results/'
+  Database:
+    Value: !Ref Catalog
+  IngestTable:
+    Value: !Ref Orders
+  ReportTable:
+    Value: !Ref Metrics

@@ -2,7 +2,30 @@
 
 Thử nghiệm ngày 19/12/2026 ở us-east-1 với 1.000 đơn giả lập. Cùng 2.300 sự kiện sinh từ mã tuần 1 được đưa vào S3 và DynamoDB. Hai ngày và ba ngành hàng tạo thành sáu nhóm. Mỗi nhóm đối chiếu số đơn đã trả tiền, đơn hủy, doanh thu theo cent và sản phẩm bán.
 
-## Kiểm tra nhanh, không cần AWS
+## Ngày 20/12 · Tăng tải lên 10.000 đơn
+
+[Tệp số liệu JSON](measurements_10000.json) lưu hai truy vấn Athena và hai lần phát riêng, mỗi lần có 23.000 sự kiện. Tệp đầu vào 3.537.833 byte chứa 2.000 đơn hủy và 1.000 bản phát lại PAID. Cả bốn phép chạy đều khớp đủ sáu nhóm với SQLite. Tổng doanh thu là 100.472.208 cent cho 8.000 đơn đã thanh toán và 24.086 sản phẩm.
+
+| Lượt | Ghi xong (s) | Log lô đầu (s) | Đọc đủ nhóm (s) | Log lô cuối (s) | Gọi Lambda | Thử lại nội bộ |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 33,813 | 144,272 | 199,906 | 200,234 | 291 | 23 |
+| 2 | 32,125 | 1,104 | 46,891 | 47,326 | 316 | 190 |
+
+Cả hai lượt dùng cùng cấu hình 256 MB, 80 sự kiện/lô và điểm bắt đầu TRIM_HORIZON. Mốc 0 là thời điểm bắt đầu phát. Lần đọc nhất quán đầu tiên khớp cả sáu nhóm có thể đến trước log cuối do bản ghi cũ không làm thay đổi tổng. Thời gian ghi và đọc dùng đồng hồ đơn điệu trên máy. Hai cột log dùng giờ CloudWatch trừ thời điểm bắt đầu trên máy nên có thể lệch do đồng hồ. Tổng số bản ghi trong các lô hoàn tất là 23.000 cho mỗi lượt. Không có dòng [ERROR]. Hai lượt chưa đủ để suy ra nguyên nhân độ trễ hoặc ước lượng P95 ổn định.
+
+Athena chạy trực tiếp mất 1.141 ms. Scheduler hẹn 13:21:00 UTC+7, Athena nhận sau 5,204 giây và hoàn tất sau 6,237 giây tính từ giờ hẹn. Truy vấn này chạy trong 1.033 ms trên tệp có sẵn nên không thể so trực tiếp với thời gian từ lúc phát sự kiện.
+
+Kiểm tra cục bộ từ thư mục gốc, không cần tài khoản AWS:
+
+```sh
+python week2/test_load.py -v
+python week2/dataset.py --orders 10000
+python week2/audit_load.py
+```
+
+Để chạy lại trên Lab, dùng quy trình bên dưới với `setup --orders 10000 --state ../trial10k.json` và cùng tệp trạng thái này cho các lệnh tiếp theo. Chạy batch và schedule, chạy events hai lần riêng biệt, kiểm tra poll sau giờ hẹn rồi đợi log trước khi chạy measure. Dùng cleanup sau khi lưu minh chứng. Trạng thái riêng lưu số đơn đã chọn. Mỗi lượt có 100.000 vị trí khóa sự kiện để không chồng lấn và cho phép chờ tối đa 300 giây sau khi ghi xong. Mặc định vẫn là 1.000 đơn.
+
+## Kiểm tra lại kết quả ngày 19/12, không cần AWS
 
 Tại thư mục gốc, dùng Python 3.11 ở chế độ mặc định:
 

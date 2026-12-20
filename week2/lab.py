@@ -10,12 +10,13 @@ from pathlib import Path
 import boto3
 from boto3.dynamodb.types import TypeSerializer, TypeDeserializer
 from botocore.exceptions import ClientError
-from dataset import ROOT, EXPECTED, ROWS, inputs, json_lines
+from dataset import ROOT, SIZES, MAX_RUNS, fixture, event_base, inputs, json_lines
 
 parser = argparse.ArgumentParser()
 parser.add_argument("action", choices=["setup","batch","schedule","poll","events","measure","cleanup"])
 parser.add_argument("--state", type=Path, required=True)
 parser.add_argument("--stack", default="Report870-Week1-24110052")
+parser.add_argument("--orders", type=int, choices=SIZES, help="Set at setup, then read from state")
 args = parser.parse_args()
 if not __debug__:
     raise RuntimeError("Run without -O to retain safety and reconciliation checks")
@@ -35,10 +36,14 @@ if args.action == "setup":
     assert not args.state.exists()
     start = int(time.time()*1000)
     state = dict(name="report870-w2-"+str(start//1000), stack=stack["StackId"],
-                 start=start, batches=[], runs=[])
+                 start=start, order_count=args.orders or 1000, batches=[], runs=[])
 else:
     state = json.loads(args.state.read_text())
     assert state["stack"] == stack["StackId"] and not state.get("cleaned")
+size = state.get("order_count", 1000)
+if args.orders is not None and size != args.orders:
+    raise ValueError("Order count differs from the saved experiment")
+ROWS, EXPECTED = fixture(size)
 name = state["name"]
 key = "raw/orders/"+name+"/orders.jsonl"
 output = out["QueryResults"]+name+"/"
@@ -61,7 +66,7 @@ def setup():
     table = ddb.describe_table(TableName=orders)["Table"]
     assert table["StreamSpecification"]["StreamViewType"] == "NEW_AND_OLD_IMAGES"
     assert not fn.list_event_source_mappings(EventSourceArn=table["LatestStreamArn"])["EventSourceMappings"]
-    data = json_lines()
+    data = json_lines(ROWS)
     s3.put_object(Bucket=bucket, Key=key, Body=data, IfNoneMatch="*", ContentType="application/x-ndjson")
     state["bytes"] = len(data)
     save()
@@ -113,6 +118,7 @@ def finish_query(qid, label, start):
     cols = [[v["VarCharValue"] for v in row["Data"]] for row in rows[1:]]
     result = {d+"#"+c:list(map(int,vals[:4])) for d,c,*vals in cols}
     assert len(rows)==7 and result==EXPECTED
+    assert stats["DataScannedInBytes"] == state["bytes"]
     report = dict(label=label, id=qid, scanned=stats["DataScannedInBytes"],
         engine_ms=stats["EngineExecutionTimeInMillis"], total_ms=stats["TotalExecutionTimeInMillis"],
         submit=status["SubmissionDateTime"].isoformat(),end=status["CompletionDateTime"].isoformat(),
@@ -181,11 +187,11 @@ def read_totals(run):
 def events():
     assert fn.get_event_source_mapping(UUID=state["uuid"])["State"]=="Enabled"
     idx = len(state["runs"])+1
-    assert idx <= 8
+    assert idx <= MAX_RUNS
     run = name+"-"+str(idx)
-    base = -state["start"]*1000-idx*10000
+    base = event_base(state["start"], idx)
     # Event IDs are negative and scoped to this experiment, not week 1 business IDs.
-    rows = list(inputs(name,run,base))
+    rows = list(inputs(name,run,base,ROWS))
     requests = [{"PutRequest":{"Item":{k:dump(v) for k,v in row.items()}}} for row in rows]
     assert read_totals(run)[0]=={}
     test = dict(run=run, base=base, begin=datetime.now(timezone.utc).isoformat())
@@ -198,7 +204,8 @@ def events():
     save()
     print("Ingest",test,flush=True)
     reads = 0
-    for _ in range(100):
+    deadline = time.monotonic() + (300 if size == 10000 else 90)
+    while time.monotonic() < deadline:
         actual, rru = read_totals(run)
         reads += rru
         if actual==EXPECTED:
@@ -208,7 +215,7 @@ def events():
             return
         time.sleep(.3)
     print(actual)
-    test["timeout"] = True
+    test.update(timeout=True, probe_rru=reads, last_groups=actual)
     save()
     raise RuntimeError("Timed out waiting for 6 groups")
 
@@ -223,6 +230,11 @@ def measure():
         messages = [e["message"] for e in all_events if start<=e["timestamp"]<end]
         payloads = [json.loads(m.split("REPORT870 ",1)[1]) for m in messages if "REPORT870 " in m]
         assert all(p["run"] == run["run"] for p in payloads)
+        # CloudWatch timestamps and the generator clock are different clocks.
+        offsets = [e["timestamp"] - start for e in all_events
+                   if start <= e["timestamp"] < end and "REPORT870 " in e["message"]]
+        if offsets:
+            run.update(first_batch_log_ms=min(offsets), last_batch_log_ms=max(offsets))
         billed = [int(m.group(1)) for msg in messages if (m:=re.search(r"Billed Duration: (\d+) ms",msg))]
         stats = {k:sum(p.get(k,0) for p in payloads) for k in ("records","reads","writes","conflicts")}
         stats.update(calls=len(billed),billed_ms=sum(billed),errors=sum("[ERROR]" in m for m in messages))
@@ -265,7 +277,9 @@ def cleanup():
             pass
     print("Triggers and function removed", flush=True)
     for idx, t in enumerate(state["runs"],1):
-        assert t["run"] == name+"-"+str(idx) and t["base"] == -state["start"]*1000-idx*10000
+        expected_base = (event_base(state["start"], idx) if "order_count" in state
+                         else -state["start"]*1000-idx*10000)
+        assert t["run"] == name+"-"+str(idx) and t["base"] == expected_base
     def erase(chunk):
         table, keys = chunk
         pending = {table:[{"DeleteRequest":{"Key":k}} for k in keys]}

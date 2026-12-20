@@ -17,7 +17,10 @@ parser.add_argument("action", choices=["setup","batch","schedule","poll","events
 parser.add_argument("--state", type=Path, required=True)
 parser.add_argument("--stack", default="Report870-Week1-24110052")
 parser.add_argument("--orders", type=int, choices=SIZES, help="Set at setup, then read from state")
+parser.add_argument("--strategy", choices=("baseline", "reuse_tx"), help="Retry strategy for events")
 args = parser.parse_args()
+if args.strategy and args.action != "events":
+    parser.error("--strategy applies only to events")
 if not __debug__:
     raise RuntimeError("Run without -O to retain safety and reconciliation checks")
 if ROOT in args.state.resolve().parents:
@@ -57,7 +60,15 @@ dump, load = TypeSerializer().serialize, TypeDeserializer().deserialize
 def save():
     temp = args.state.with_suffix(".tmp")
     temp.write_text(json.dumps(state, indent=2))
-    temp.replace(args.state)
+    # A concurrent read can briefly lock the destination on Windows.
+    for attempt in range(6):
+        try:
+            temp.replace(args.state)
+            return
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(0.05 * 2**attempt)
 
 
 def setup():
@@ -192,9 +203,12 @@ def events():
     base = event_base(state["start"], idx)
     # Event IDs are negative and scoped to this experiment, not week 1 business IDs.
     rows = list(inputs(name,run,base,ROWS))
+    strategy = args.strategy or "baseline"
+    for row in rows:
+        row["strategy"] = strategy
     requests = [{"PutRequest":{"Item":{k:dump(v) for k,v in row.items()}}} for row in rows]
     assert read_totals(run)[0]=={}
-    test = dict(run=run, base=base, begin=datetime.now(timezone.utc).isoformat())
+    test = dict(run=run, strategy=strategy, base=base, begin=datetime.now(timezone.utc).isoformat())
     state["runs"].append(test)
     save()
     start = time.monotonic()
@@ -224,20 +238,23 @@ def measure():
     import re
     all_events = [e for page in logs.get_paginator("filter_log_events").paginate(
         logGroupName="/aws/lambda/"+name, startTime=state["start"]) for e in page["events"]]
-    for idx, run in enumerate(state["runs"]):
+    from invocations import by_run
+    grouped = by_run(all_events)
+    assert set(grouped) == {r["run"] for r in state["runs"]}
+    for run in state["runs"]:
         start = int(datetime.fromisoformat(run["begin"]).timestamp()*1000)
-        end = int(datetime.fromisoformat(state["runs"][idx+1]["begin"]).timestamp()*1000) if idx+1<len(state["runs"]) else 10**15
-        messages = [e["message"] for e in all_events if start<=e["timestamp"]<end]
+        entries = grouped[run["run"]]
+        messages = [e["message"] for e in entries]
         payloads = [json.loads(m.split("REPORT870 ",1)[1]) for m in messages if "REPORT870 " in m]
         assert all(p["run"] == run["run"] for p in payloads)
+        assert all(p.get("strategy", "baseline") == run.get("strategy", "baseline") for p in payloads)
         # CloudWatch timestamps and the generator clock are different clocks.
-        offsets = [e["timestamp"] - start for e in all_events
-                   if start <= e["timestamp"] < end and "REPORT870 " in e["message"]]
+        offsets = [e["timestamp"] - start for e in entries if "REPORT870 " in e["message"]]
         if offsets:
             run.update(first_batch_log_ms=min(offsets), last_batch_log_ms=max(offsets))
         billed = [int(m.group(1)) for msg in messages if (m:=re.search(r"Billed Duration: (\d+) ms",msg))]
-        stats = {k:sum(p.get(k,0) for p in payloads) for k in ("records","reads","writes","conflicts")}
-        stats.update(calls=len(billed),billed_ms=sum(billed),errors=sum("[ERROR]" in m for m in messages))
+        stats = {k:sum(p.get(k,0) for p in payloads) for k in ("records","reads","writes","conflicts","batch_gets","reused","stale")}
+        stats.update(chunks=len(payloads),calls=len(billed),billed_ms=sum(billed),errors=sum("[ERROR]" in m for m in messages))
         run["usage"] = stats
         run["final_match"] = read_totals(run["run"])[0]==EXPECTED
         if "observed_ms" in run:

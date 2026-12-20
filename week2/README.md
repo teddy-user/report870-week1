@@ -2,6 +2,48 @@
 
 Thử nghiệm ngày 19/12/2026 ở us-east-1 với 1.000 đơn giả lập. Cùng 2.300 sự kiện sinh từ mã tuần 1 được đưa vào S3 và DynamoDB. Hai ngày và ba ngành hàng tạo thành sáu nhóm. Mỗi nhóm đối chiếu số đơn đã trả tiền, đơn hủy, doanh thu theo cent và sản phẩm bán.
 
+## Ngày 21/12 · Giảm số lần đọc lại trạng thái đơn hàng
+
+Trên cùng một kết nối DynamoDB Streams, Lambda 256 MB nhận tối đa 80 sự kiện mỗi lô. Cả ba lượt đều phát lại cùng chuỗi 23.000 sự kiện của 10.000 đơn với khóa riêng, khớp 6/6 nhóm khi kiểm tra lại và không có dòng `[ERROR]`. [Dữ liệu đã lọc](measurements_retry.json) gồm kết quả từng nhóm và số đo từng lượt.
+
+| Chỉ tiêu | Khởi động | Trước tối ưu | Sau tối ưu |
+|---|---:|---:|---:|
+| Thời gian nạp (s) | 31,578 | 31,313 | 33,125 |
+| Từ đầu phát đến khi đọc đúng sáu nhóm (s) | 239,875 | 48,453 | 46,703 |
+| Lần gọi Lambda | 290 | 305 | 321 |
+| Tổng thời gian tính phí Lambda (ms) | 52.405 | 170.110 | 161.243 |
+| Lần thử lại trong mã Lambda | 15 | 209 | 189 |
+| Có lỗi điều kiện phiên bản | 13 | 99 | 91 |
+| Số lần dùng lại giao dịch | 0 | 0 | 25 |
+| Lần gọi BatchGetItem trong mã | 305 | 514 | 485 |
+| Đơn vị đọc trạng thái được SDK trả về | 24.152 | 39.213 | 35.787 |
+| Đơn vị ghi giao dịch thành công | 34.984 | 35.200 | 35.380 |
+
+**Cơ chế.** `baseline` đọc lại trạng thái sau mỗi lần hủy có thể thử lại. `reuse_tx` chỉ gửi lại cùng giao dịch khi mọi lý do hủy có lỗi đều là `TransactionConflict`. Điều kiện ghi vẫn buộc phiên bản khớp với lần đọc hoặc khóa chưa tồn tại. Nếu phiên bản đã đổi, Lambda phải đọc lại và tính lại chênh lệch. Cập nhật trạng thái và tổng theo nhóm luôn nằm trong cùng giao dịch.
+
+**Diễn giải.** Loại lượt khởi động khỏi phép so sánh. Trong cặp đo còn lại, thời gian chờ kết quả giảm 1,750 giây (3,61%), đơn vị đọc giảm 8,74% và thời gian tính phí cộng dồn giảm 5,21%. Số lần gọi tăng 16 và đơn vị ghi tăng 180. Cách mới bỏ qua 25 lần đọc trong 189 lần thử lại. Phân bố lô, thời gian nạp và mức tranh chấp khác nhau nên chưa thể quy toàn bộ chênh lệch cho thay đổi mã. Cần đo lặp. Số lần thử lại chỉ tính vòng lặp trong Lambda. Chưa tính thử lại nội bộ SDK hoặc chi phí không được phản hồi trả về.
+
+**Đồng hồ.** Đo thời gian chờ bằng đồng hồ đơn điệu trên máy phát, thăm dò khoảng 0,3 giây cộng thời gian truy vấn. Độ lệch log đầu so với giờ máy là −201 và −330 ms ở hai lượt sau. Đây là sai lệch giữa hai nguồn giờ, không dùng làm độ trễ. Mã ghép log theo từng luồng, đối chiếu mã yêu cầu START/REPORT và lấy khóa lượt từ REPORT870. Một số dòng kết quả đến ngay sau REPORT nên ranh giới là START tiếp theo. Nếu thiếu log, lẫn lượt hoặc thiếu thông tin tính phí, phép kiểm tra dừng.
+
+### Tái lập thử nghiệm ngày 21/12
+
+Chạy từ thư mục gốc với boto3 và quyền Lab như hướng dẫn bên dưới. Dùng tệp trạng thái mới ngoài repo. Chờ ít nhất 7 giây giữa hai lượt và đợi CloudWatch nhận đủ log trước khi đo. Nếu thiếu log, kiểm tra lỗi rồi chạy lại `measure` trước khi dọn.
+
+```sh
+python week2/test_retry.py -v
+python week2/test_invocations.py -v
+python week2/audit_retry.py
+python week2/lab.py setup --orders 10000 --state ../trial21.json
+python week2/lab.py events --strategy baseline --state ../trial21.json
+python week2/lab.py events --strategy baseline --state ../trial21.json
+python week2/lab.py events --strategy reuse_tx --state ../trial21.json
+python week2/lab.py measure --state ../trial21.json
+python week2/audit_retry.py --state ../trial21.json --out ../result21.json
+python week2/lab.py cleanup --state ../trial21.json
+```
+
+Năm kiểm thử ngoại tuyến dùng dữ liệu phản hồi giả lập để kiểm tra logic thử lại. Khi giả lập hai xung đột liên tiếp, cả hai cách đều gửi giao dịch ba lần. Cách mới đọc một lần thay vì ba lần. Nếu đơn đã bị hủy ở phiên bản mới trong lúc chờ, lần ghi cũ bị chặn và sự kiện PAID cũ bị bỏ qua sau khi đọc lại. Các số trong bảng trên lấy từ AWS.
+
 ## Ngày 20/12 · Tăng tải lên 10.000 đơn
 
 [Tệp số liệu JSON](measurements_10000.json) lưu hai truy vấn Athena và hai lần phát riêng, mỗi lần có 23.000 sự kiện. Tệp đầu vào 3.537.833 byte chứa 2.000 đơn hủy và 1.000 bản phát lại PAID. Cả bốn phép chạy đều khớp đủ sáu nhóm với SQLite. Tổng doanh thu là 100.472.208 cent cho 8.000 đơn đã thanh toán và 24.086 sản phẩm.

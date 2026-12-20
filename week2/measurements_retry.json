@@ -1,0 +1,196 @@
+{
+  "events": 23000,
+  "orders": 10000,
+  "region": "us-east-1",
+  "runs": [
+    {
+      "begin": "2026-12-20T20:49:16.628133+00:00",
+      "final_match": true,
+      "first_batch_log_ms": 181534,
+      "groups": {
+        "2026-12-04#books": [
+          1350,
+          358,
+          16803355,
+          4105
+        ],
+        "2026-12-04#electronics": [
+          1340,
+          311,
+          16980666,
+          4017
+        ],
+        "2026-12-04#home": [
+          1310,
+          331,
+          16643517,
+          3965
+        ],
+        "2026-12-05#books": [
+          1319,
+          344,
+          16406572,
+          3995
+        ],
+        "2026-12-05#electronics": [
+          1294,
+          327,
+          16585151,
+          3822
+        ],
+        "2026-12-05#home": [
+          1387,
+          329,
+          17052947,
+          4182
+        ]
+      },
+      "ingest_ms": 31578,
+      "input_wru": 23000.0,
+      "last_batch_log_ms": 238899,
+      "observed_ms": 239875,
+      "phase": "warmup",
+      "probe_rru": 372.0,
+      "strategy": "baseline",
+      "usage": {
+        "batch_gets": 305,
+        "billed_ms": 52405,
+        "calls": 290,
+        "chunks": 290,
+        "conflicts": 15,
+        "errors": 0,
+        "reads": 24152.0,
+        "records": 23000,
+        "reused": 0,
+        "stale": 13,
+        "writes": 34984.0
+      }
+    },
+    {
+      "begin": "2026-12-20T20:53:32.990294+00:00",
+      "final_match": true,
+      "first_batch_log_ms": -201,
+      "groups": {
+        "2026-12-04#books": [
+          1350,
+          358,
+          16803355,
+          4105
+        ],
+        "2026-12-04#electronics": [
+          1340,
+          311,
+          16980666,
+          4017
+        ],
+        "2026-12-04#home": [
+          1310,
+          331,
+          16643517,
+          3965
+        ],
+        "2026-12-05#books": [
+          1319,
+          344,
+          16406572,
+          3995
+        ],
+        "2026-12-05#electronics": [
+          1294,
+          327,
+          16585151,
+          3822
+        ],
+        "2026-12-05#home": [
+          1387,
+          329,
+          17052947,
+          4182
+        ]
+      },
+      "ingest_ms": 31313,
+      "input_wru": 23000.0,
+      "last_batch_log_ms": 47396,
+      "observed_ms": 48453,
+      "phase": "before",
+      "probe_rru": 31.0,
+      "strategy": "baseline",
+      "usage": {
+        "batch_gets": 514,
+        "billed_ms": 170110,
+        "calls": 305,
+        "chunks": 305,
+        "conflicts": 209,
+        "errors": 0,
+        "reads": 39213.0,
+        "records": 23000,
+        "reused": 0,
+        "stale": 99,
+        "writes": 35200.0
+      }
+    },
+    {
+      "begin": "2026-12-20T20:55:00.401628+00:00",
+      "final_match": true,
+      "first_batch_log_ms": -330,
+      "groups": {
+        "2026-12-04#books": [
+          1350,
+          358,
+          16803355,
+          4105
+        ],
+        "2026-12-04#electronics": [
+          1340,
+          311,
+          16980666,
+          4017
+        ],
+        "2026-12-04#home": [
+          1310,
+          331,
+          16643517,
+          3965
+        ],
+        "2026-12-05#books": [
+          1319,
+          344,
+          16406572,
+          3995
+        ],
+        "2026-12-05#electronics": [
+          1294,
+          327,
+          16585151,
+          3822
+        ],
+        "2026-12-05#home": [
+          1387,
+          329,
+          17052947,
+          4182
+        ]
+      },
+      "ingest_ms": 33125,
+      "input_wru": 23000.0,
+      "last_batch_log_ms": 45557,
+      "observed_ms": 46703,
+      "phase": "after",
+      "probe_rru": 24.0,
+      "strategy": "reuse_tx",
+      "usage": {
+        "batch_gets": 485,
+        "billed_ms": 161243,
+        "calls": 321,
+        "chunks": 321,
+        "conflicts": 189,
+        "errors": 0,
+        "reads": 35787.0,
+        "records": 23000,
+        "reused": 25,
+        "stale": 91,
+        "writes": 35380.0
+      }
+    }
+  ]
+}

@@ -26,7 +26,7 @@ def contribution(row):
     return [paid, int(row["status"] == "CANCELLED"), paid * row["cents"], paid * row["items"]]
 
 
-def apply(run, events, usage):
+def prepare(run, events, usage):
     # Day and category are immutable. Duplicate versions have identical content.
     newest = {}
     for e in events:
@@ -34,6 +34,7 @@ def apply(run, events, usage):
         if oid not in newest or e["ver"] > newest[oid]["ver"]:
             newest[oid] = e
     keys = [encode(dict(pk=run + "#state", sk=oid)) for oid in newest]
+    usage["batch_gets"] += 1
     res = db.batch_get_item(RequestItems={table: {"Keys": keys, "ConsistentRead": True}},
                             ReturnConsumedCapacity="TOTAL")
     usage["reads"] += sum(x["CapacityUnits"] for x in res["ConsumedCapacity"])
@@ -60,9 +61,38 @@ def apply(run, events, usage):
                                   UpdateExpression="ADD paid :p, cancelled :c, revenue_cents :r, sold :s",
                                   ExpressionAttributeValues=encode(dict(zip((":p",":c",":r",":s"),vec))))})
     # At most 80 distinct order states and 6 aggregate items, committed together.
-    write = db.transact_write_items(TransactItems=tx, ReturnConsumedCapacity="TOTAL") if tx else {}
-    units = lambda r: sum(v["CapacityUnits"] for v in r.get("ConsumedCapacity", []))
-    print("REPORT870", json.dumps(dict(run=run, records=len(events), writes=units(write), **usage)))
+    return tx
+
+
+def apply(run, events, strategy):
+    usage = dict(reads=0, conflicts=0, batch_gets=0, reused=0, stale=0)
+    tx = None
+    for attempt in range(15):
+        if tx is None:
+            tx = prepare(run, events, usage)
+        else:
+            usage["reused"] += 1
+        try:
+            write = db.transact_write_items(TransactItems=tx, ReturnConsumedCapacity="TOTAL") if tx else {}
+            units = sum(v["CapacityUnits"] for v in write.get("ConsumedCapacity", []))
+            print("REPORT870", json.dumps(dict(run=run, strategy=strategy, records=len(events),
+                                               writes=units, **usage)))
+            return
+        except db.exceptions.TransactionCanceledException as exc:
+            codes = {r.get("Code") for r in exc.response.get("CancellationReasons", [])}
+            codes.discard("None")
+            if attempt == 14 or not codes or codes - {
+                    "ConditionalCheckFailed", "TransactionConflict",
+                    "ThrottlingError", "ProvisionedThroughputExceeded"}:
+                raise
+            usage["conflicts"] += 1
+            if "ConditionalCheckFailed" in codes:
+                usage["stale"] += 1
+            # Reuse only after a pure conflict. All state writes still check the
+            # expected version atomically with ADD. A stale version forces a rebuild.
+            if strategy != "reuse_tx" or codes != {"TransactionConflict"}:
+                tx = None
+            time.sleep(random.uniform(0.08, min(1.2, 0.25 * 2**attempt)))
 
 
 def handler(event, context):
@@ -72,22 +102,11 @@ def handler(event, context):
         if record["eventName"] != "INSERT" or image.get("experiment", {}).get("S") != os.environ["EXPERIMENT"]:
             continue
         item = decode(image)
-        groups[item["run"]].append(item)
-    for run, rows in groups.items():
+        strategy = item.get("strategy", "baseline")
+        if strategy not in ("baseline", "reuse_tx"):
+            raise ValueError("Unknown retry strategy")
+        groups[item["run"], strategy].append(item)
+    for (run, strategy), rows in groups.items():
         for i in range(0, len(rows), 80):
-            # Different stream shards can update the same order or aggregate.
-            # Re-read after a conflicting transaction; never reuse stale deltas.
-            usage = {"reads": 0, "conflicts": 0}
-            for attempt in range(15):
-                try:
-                    apply(run, rows[i:i+80], usage)
-                    break
-                except db.exceptions.TransactionCanceledException as exc:
-                    reasons = exc.response.get("CancellationReasons", [])
-                    if attempt == 14 or any(r.get("Code") not in
-                            ("None", "ConditionalCheckFailed", "TransactionConflict",
-                             "ThrottlingError", "ProvisionedThroughputExceeded") for r in reasons):
-                        raise
-                    usage["conflicts"] += 1
-                    time.sleep(random.uniform(0.08, min(1.2, 0.25 * 2**attempt)))
+            apply(run, rows[i:i+80], strategy)
     return {"runs": len(groups)}

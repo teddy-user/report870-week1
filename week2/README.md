@@ -2,6 +2,45 @@
 
 Thử nghiệm ngày 19/12/2026 ở us-east-1 với 1.000 đơn giả lập. Cùng 2.300 sự kiện sinh từ mã tuần 1 được đưa vào S3 và DynamoDB. Hai ngày và ba ngành hàng tạo thành sáu nhóm. Mỗi nhóm đối chiếu số đơn đã trả tiền, đơn hủy, doanh thu theo cent và sản phẩm bán.
 
+## Ngày 22/12 · Đối chiếu CloudWatch với log Lambda
+
+Chạy một lượt `reuse_tx` với 1.000 đơn và 2.300 sự kiện ở us-east-1. DynamoDB khớp 6/6 nhóm với kết quả chuẩn. Sau khi nạp xong trong 4,906 giây, ứng dụng tiếp tục thăm dò. Tổng thời gian từ đầu phát đến khi đọc đúng sáu nhóm là 195,781 giây, bao gồm cả giai đoạn chờ kết nối mới bắt đầu xử lý. Thời gian này khác với thời gian chạy của từng lời gọi Lambda.
+
+| Nguồn | Lần gọi | Lỗi | Bị giới hạn | Mẫu Duration | Trạng thái cảnh báo |
+|---|---:|---:|---:|---:|---|
+| [CloudWatch lúc đầu](measurements_monitor_early.json) | 16 | 0 | 0 | 16 | INSUFFICIENT_DATA |
+| [CloudWatch sau cập nhật](measurements_monitor.json) | 31 | 0 | 0 | 31 | OK |
+| CloudWatch Logs | 31 REPORT | 0 dòng [ERROR] | — | — | — |
+
+Hai lần đọc thuộc cùng một lượt thử. Lần đầu thiếu 15 lời gọi so với log. Lần sau, cả Invocations và SampleCount của Duration đều bằng số REPORT. Tổng Duration đạt 4.366,9 ms, trung bình 140,868 ms và lớn nhất 333,26 ms. Tổng Billed Duration theo REPORT là 4.856 ms. Không dùng Duration để suy ra hóa đơn.
+
+Cảnh báo theo dõi tổng Errors của hàm theo chu kỳ 60 giây, ngưỡng từ 1 lỗi trong một chu kỳ. Lịch sử ghi nhận chuyển từ INSUFFICIENT_DATA sang OK lúc 02:36:35 ngày 22/12 giờ Việt Nam (19:36:35 ngày 21/12 UTC). Đây là lượt chạy bình thường. Chưa kiểm tra chuyển sang ALARM bằng lỗi thật hay việc gửi thông báo. Không coi thiếu điểm đo là không có lỗi.
+
+### Cách kiểm tra lại
+
+Trong môi trường có boto3, từ gốc repo, hai lệnh sau chạy ngoại tuyến. Lệnh kiểm tra ảnh chụp số liệu đọc JSON đã lưu và đối chiếu số đếm. Phép kiểm tra sáu nhóm được thực hiện trực tiếp với DynamoDB khi chạy `lab.py measure`.
+
+```sh
+python -m unittest discover -s week2 -v
+python week2/audit_monitor.py
+```
+
+Để đo lại trên Lab đã cấp quyền, dùng một tệp trạng thái mới ngoài repo và chỉ phát **một** lượt. Chờ CloudWatch nhận đủ log trước `measure`. Đợi các điểm số liệu theo phút xuất hiện trước `collect`. Nếu cần thu lại, đổi tên tệp kết quả và giữ nguyên trạng thái. Luôn dọn cảnh báo của lượt này trước khi xóa Lambda.
+
+```sh
+python week2/lab.py setup --orders 1000 --state ../trial22.json
+python week2/monitor.py create --state ../trial22.json
+python week2/lab.py events --strategy reuse_tx --wait-seconds 480 --state ../trial22.json
+python week2/lab.py measure --state ../trial22.json
+python week2/monitor.py status --state ../trial22.json
+python week2/monitor.py collect --state ../trial22.json --out ../metrics22.json
+python week2/audit_monitor.py ../metrics22.json
+python week2/monitor.py remove --state ../trial22.json
+python week2/lab.py cleanup --state ../trial22.json
+```
+
+`monitor.py` kiểm tra stack, vai trò và định danh thí nghiệm. Cảnh báo chỉ theo dõi hàm của phiên này, có thẻ Owner và Project, không có hành động hay người nhận. Nếu bị từ chối quyền, ghi lại thao tác và mã lỗi. Không thay đổi IAM. Dữ liệu bị thiếu được giữ riêng với giá trị 0. Thời gian trung bình dùng tổng Duration chia tổng SampleCount, không lấy trung bình các trung bình theo phút.
+
 ## Ngày 21/12 · Giảm số lần đọc lại trạng thái đơn hàng
 
 Trên cùng một kết nối DynamoDB Streams, Lambda 256 MB nhận tối đa 80 sự kiện mỗi lô. Cả ba lượt đều phát lại cùng chuỗi 23.000 sự kiện của 10.000 đơn với khóa riêng, khớp 6/6 nhóm khi kiểm tra lại và không có dòng `[ERROR]`. [Dữ liệu đã lọc](measurements_retry.json) gồm kết quả từng nhóm và số đo từng lượt.

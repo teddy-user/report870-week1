@@ -1,0 +1,50 @@
+{
+  "alarm": "OK",
+  "end_exclusive_utc": "2026-12-21T19:40:00+00:00",
+  "groups_match": true,
+  "logs": {
+    "billed_ms": 4856,
+    "calls": 31,
+    "conflicts": 0,
+    "errors": 0,
+    "records": 2300
+  },
+  "metrics": {
+    "Duration": [
+      {
+        "Maximum": 333.26,
+        "SampleCount": 31.0,
+        "Sum": 4366.9,
+        "utc": "2026-12-21T19:35:00+00:00"
+      }
+    ],
+    "Errors": [
+      {
+        "Sum": 0.0,
+        "utc": "2026-12-21T19:35:00+00:00"
+      }
+    ],
+    "Invocations": [
+      {
+        "Sum": 31.0,
+        "utc": "2026-12-21T19:35:00+00:00"
+      }
+    ],
+    "Throttles": [
+      {
+        "Sum": 0.0,
+        "utc": "2026-12-21T19:35:00+00:00"
+      }
+    ]
+  },
+  "orders": 1000,
+  "region": "us-east-1",
+  "start_utc": "2026-12-21T19:31:00+00:00",
+  "transitions": [
+    {
+      "current": "OK",
+      "previous": "INSUFFICIENT_DATA",
+      "utc": "2026-12-21T19:36:35.850000+00:00"
+    }
+  ]
+}

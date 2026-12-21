@@ -18,7 +18,11 @@ parser.add_argument("--state", type=Path, required=True)
 parser.add_argument("--stack", default="Report870-Week1-24110052")
 parser.add_argument("--orders", type=int, choices=SIZES, help="Set at setup, then read from state")
 parser.add_argument("--strategy", choices=("baseline", "reuse_tx"), help="Retry strategy for events")
+parser.add_argument("--wait-seconds", type=int, choices=range(30, 541), metavar="30..540",
+                    help="Override the post-ingest timeout for a new stream mapping")
 args = parser.parse_args()
+if args.wait_seconds and args.action != "events":
+    parser.error("--wait-seconds applies only to events")
 if args.strategy and args.action != "events":
     parser.error("--strategy applies only to events")
 if not __debug__:
@@ -218,7 +222,7 @@ def events():
     save()
     print("Ingest",test,flush=True)
     reads = 0
-    deadline = time.monotonic() + (300 if size == 10000 else 90)
+    deadline = time.monotonic() + (args.wait_seconds or (300 if size == 10000 else 90))
     while time.monotonic() < deadline:
         actual, rru = read_totals(run)
         reads += rru

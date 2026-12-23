@@ -13,7 +13,7 @@ from botocore.exceptions import ClientError
 from dataset import ROOT, SIZES, MAX_RUNS, fixture, event_base, inputs, json_lines
 
 parser = argparse.ArgumentParser()
-parser.add_argument("action", choices=["setup","batch","schedule","poll","events","measure","cleanup"])
+parser.add_argument("action", choices=["setup","batch","schedule","poll","events","paired","recover","measure","cleanup"])
 parser.add_argument("--state", type=Path, required=True)
 parser.add_argument("--stack", default="Report870-Week1-24110052")
 parser.add_argument("--orders", type=int, choices=SIZES, help="Set at setup, then read from state")
@@ -118,7 +118,7 @@ def query_args(label):
                 ResultConfiguration={"OutputLocation":output}, WorkGroup="primary")
 
 
-def finish_query(qid, label, start):
+def finish_query(qid, label, start, paired_run=False):
     for _ in range(100):
         q = ath.get_query_execution(QueryExecutionId=qid)["QueryExecution"]
         status = q["Status"]
@@ -137,7 +137,10 @@ def finish_query(qid, label, start):
     report = dict(label=label, id=qid, scanned=stats["DataScannedInBytes"],
         engine_ms=stats["EngineExecutionTimeInMillis"], total_ms=stats["TotalExecutionTimeInMillis"],
         submit=status["SubmissionDateTime"].isoformat(),end=status["CompletionDateTime"].isoformat(),
-        observed_ms=round(1000*(time.time()-start)), groups=result)
+        groups=result)
+    if paired_run:
+        return report
+    report["observed_ms"] = round(1000*(time.time()-start))
     state["batches"].append(report)
     save()
     print({k:v for k,v in report.items() if k!="groups"},"6/6",flush=True)
@@ -267,9 +270,153 @@ def measure():
     save()
 
 
+def pair_key(index):
+    return key.replace("orders.jsonl", f"pair{index}.jsonl")
+
+
+def paired_query(label, dest):
+    params = query_args(label)
+    assert params["QueryString"].count(key) == 1
+    params["QueryString"] = params["QueryString"].replace(key, dest)
+    return params
+
+
+def find_query(params):
+    from audit_paired import same_query
+    ids = ath.list_query_executions(WorkGroup="primary", MaxResults=20)["QueryExecutionIds"]
+    if ids:
+        found = ath.batch_get_query_execution(QueryExecutionIds=ids)["QueryExecutions"]
+        for q in found:
+            if same_query(q["Query"], params["QueryString"]):
+                return q["QueryExecutionId"]
+
+
+def recover():
+    # Preserve a successful query with a missed polling window. Never infer a
+    # client observation time from the AWS server's completion timestamp.
+    idx = len(state["runs"])
+    assert idx == 2 and not state["batches"] and len(state["pairs"]) == 1
+    assert state["pairs"][0]["index"] == idx and "observed_ms" in state["runs"][-1]
+    label = f"pair{idx}"
+    qid = find_query(paired_query(label, pair_key(idx)))
+    assert qid
+    report = finish_query(qid, label, None, paired_run=True)
+    report["excluded"] = "missed_client_observation"
+    state["batches"].append(report)
+    save()
+    print(label, "reconciled 6/6, excluded")
+
+
+def paired():
+    # One warm-up run, then one fresh S3 key, scheduler and event range per pair.
+    idx = len(state["runs"]) + 1
+    assert size == 1000 and 2 <= idx <= 4 + sum("excluded" in x for x in state["batches"]) and len(state["batches"]) == idx - 2
+    assert all(r["strategy"] == "reuse_tx" and "observed_ms" in r for r in state["runs"])
+    assert fn.get_event_source_mapping(UUID=state["uuid"])["State"] == "Enabled"
+    pairs = state.setdefault("pairs", [])
+    assert len(pairs) == idx - 2
+    label = f"pair{idx}"
+    target_name = name + "-" + label
+    run = name + "-" + str(idx)
+    base = event_base(state["start"], idx)
+    rows = list(inputs(name, run, base, ROWS))
+    requests = [{"PutRequest": {"Item": {k: dump(v) for k, v in dict(row, strategy="reuse_tx").items()}}}
+                for row in rows]
+    data = json_lines(ROWS)
+    assert len(data) == state["bytes"] and not read_totals(run)[0]
+    dest = pair_key(idx)
+    assert not s3.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]
+    params = paired_query(label, dest)
+    target = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    if target.timestamp() - time.time() < 40:
+        target += timedelta(minutes=1)
+    pair = dict(index=idx, target=target.isoformat())
+    pairs.append(pair)
+    save()
+    sched.create_schedule(
+        Name=target_name, ScheduleExpression="at(" + target.strftime("%Y-%m-%dT%H:%M:%S") + ")",
+        ScheduleExpressionTimezone="UTC", FlexibleTimeWindow={"Mode": "OFF"},
+        Target={"Arn": "arn:aws:scheduler:::aws-sdk:athena:startQueryExecution",
+                "RoleArn": out["RoleReference"], "Input": json.dumps(params),
+                "RetryPolicy": {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60}})
+    print(label, "target UTC", pair["target"], flush=True)
+    pair["scheduled"] = True
+    save()
+
+    def elapsed():
+        return round((time.monotonic() - start) * 1000)
+
+    def batch_path():
+        s3.put_object(Bucket=bucket, Key=dest, Body=data, IfNoneMatch="*",
+                      ContentType="application/x-ndjson")
+        upload = elapsed()
+        if upload >= pair["wait_ms"]:
+            raise RuntimeError("Missed intended batch cutoff")
+        time.sleep(max(0, (pair["wait_ms"] - elapsed()) / 1000))
+        while elapsed() < 150000:
+            qid = find_query(params)
+            if qid:
+                result = finish_query(qid, label, start, paired_run=True)
+                result.update(upload_ms=upload, observed_ms=elapsed())
+                return result
+            time.sleep(.3)
+        raise RuntimeError("Scheduled query not found")
+
+    def stream_path():
+        with futures.ThreadPoolExecutor(max_workers=8) as pool:
+            units = sum(pool.map(write_chunk, [requests[i:i+25] for i in range(0, len(rows), 25)]))
+        ingest = elapsed()
+        reads = 0
+        while elapsed() < 150000:
+            actual, rru = read_totals(run)
+            reads += rru
+            if actual == EXPECTED:
+                return dict(input_wru=units, ingest_ms=ingest, probe_rru=reads,
+                            groups=actual, observed_ms=elapsed())
+            time.sleep(.3)
+        raise RuntimeError("Stream result timeout")
+
+    test = dict(run=run, base=base, strategy="reuse_tx")
+    state["runs"].append(test)
+    save()
+    time.sleep(max(0, target.timestamp() - time.time() - 20))
+    with futures.ThreadPoolExecutor(max_workers=2) as pool:
+        now = datetime.now(timezone.utc)
+        start = time.monotonic()
+        test["begin"] = now.isoformat()
+        pair["wait_ms"] = round((target - now).total_seconds() * 1000)
+        assert 18000 <= pair["wait_ms"] <= 21000
+        batch_job = pool.submit(batch_path)
+        stream_job = pool.submit(stream_path)
+        test.update(stream_job.result())
+        save()
+        result = batch_job.result()
+        state["batches"].append(result)
+        save()
+    print(label, "6/6 each, stream ms", test["observed_ms"], "batch ms", result["observed_ms"])
+
+
+def clean_pairs():
+    for idx, pair in enumerate(state.get("pairs", []), 2):
+        assert pair["index"] == idx and 2 <= idx <= 5
+        dest = pair_key(idx)
+        label = name + f"-pair{idx}"
+        try:
+            info = sched.get_schedule(Name=label)
+            assert dest in info["Target"]["Input"] and info["Target"]["RoleArn"] == out["RoleReference"]
+            sched.delete_schedule(Name=label)
+        except sched.exceptions.ResourceNotFoundException:
+            pass
+        if s3.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]:
+            assert s3.get_object(Bucket=bucket, Key=dest)["Body"].read() == json_lines(ROWS)
+            s3.delete_object(Bucket=bucket, Key=dest)
+        assert not s3.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]
+
+
 def cleanup():
     # Only the resources and keys of the selected trial, never the week 1 stack.
     assert name == "report870-w2-"+str(state["start"]//1000)
+    clean_pairs()
     if state.get("scheduled"):
         try:
             schedule_info = sched.get_schedule(Name=name)

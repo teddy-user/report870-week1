@@ -2,6 +2,58 @@
 
 Thử nghiệm ngày 19/12/2026 ở us-east-1 với 1.000 đơn giả lập. Cùng 2.300 sự kiện sinh từ mã tuần 1 được đưa vào S3 và DynamoDB. Hai ngày và ba ngành hàng tạo thành sáu nhóm. Mỗi nhóm đối chiếu số đơn đã trả tiền, đơn hủy, doanh thu theo cent và sản phẩm bán.
 
+## Ngày 23/12 · Đo hai nhánh từ cùng mốc phát
+
+Trong [ba cặp đo hợp lệ](measurements_paired.json), cả hai nhánh đều khớp 6/6 nhóm với kết quả chuẩn. Với lịch hẹn cách giờ phát khoảng 20 giây, trung vị thời gian đọc đủ kết quả của nhánh sự kiện thấp hơn nhánh lô 36,703 giây. Chi phí thành phần ước tính theo giá niêm yết lại cao hơn ở nhánh sự kiện, chủ yếu do ghi DynamoDB.
+
+| Giờ hẹn (UTC+7) | Tải lên S3 (s) | Riêng Athena (s) | Phát đến đọc đủ, lô (s) | Phát đến đọc đủ, sự kiện (s) | Gọi Lambda | Thử lại nội bộ |
+|---|---:|---:|---:|---:|---:|---:|
+| 15:28 | 2,735 | 0,688 | 59,281 | 7,750 | 57 | 44 |
+| 15:30 | 2,594 | 0,727 | 44,141 | 7,438 | 52 | 33 |
+| 15:32 | 2,828 | 0,782 | 40,141 | 7,391 | 50 | 29 |
+
+| Thành phần ước tính (USD cho 1.000 đơn) | 15:28 | 15:30 | 15:32 | Trung vị |
+|---|---:|---:|---:|---:|
+| S3 PUT + Scheduler + Athena | 0,00005368 | 0,00005368 | 0,00005368 | 0,00005368 |
+| DynamoDB + Lambda | 0,00437595 | 0,00428708 | 0,00424996 | 0,00428708 |
+| Thăm dò Metrics của bộ đo, ngoài hai dòng trên | 0,00000075 | 0,00000075 | 0,00000075 | 0,00000075 |
+
+Cả ba lượt có 0 dòng lỗi Lambda. Thử lại giao dịch trong mã không đồng nghĩa với lần gọi Lambda bị lỗi. Dùng thời gian đơn điệu trên máy để so sánh hai nhánh. Giờ AWS và đồng hồ máy có sai lệch, không lấy dấu giờ máy trừ giờ AWS để suy ra thời gian mạng.
+
+### Phương pháp và giới hạn
+
+Mỗi cặp dùng 1.000 đơn, 2.300 sự kiện, 351.757 byte JSONL và cùng thứ tự phát từ bộ sinh tuần 1. Trước khi đo, tạo lịch EventBridge một lần, chuẩn bị dữ liệu trong bộ nhớ và xác nhận vùng khóa sạch. Tại cùng một mốc trên đồng hồ đơn điệu, máy phát giao việc cho hai luồng. Một luồng tải tệp mới lên S3, sau đó tìm truy vấn theo lịch và đọc kết quả Athena. Luồng kia ghi vào Orders rồi đọc nhất quán Metrics. Mỗi luồng dừng khi bốn chỉ tiêu của cả sáu nhóm khớp SQLite. Kiểm tra lại bằng CloudWatch Logs và đọc Metrics cuối phiên.
+
+Mốc phát cách giờ hẹn khoảng 20 giây. Phép đo bao gồm thời gian truyền, chờ lịch, gọi API, thăm dò và đọc kết quả. Mốc sẵn sàng thực tế có thể sớm hơn thời điểm máy quan sát. Athena dùng bảng Glue tuần 1 và lọc đúng đường dẫn từng tệp. Thời gian truy vấn riêng do Athena trả về không bao gồm phần chờ. Đây là mô phỏng lịch ngắn, không đại diện cho thời gian chờ trung bình của lịch chạy mỗi đêm. Ba cặp chưa đủ suy rộng cho tải khác.
+
+Lượt khởi động Streams khớp sau 189,281 giây. Lượt pair2 có kết quả hai nhánh đúng nhưng trình thăm dò bỏ lỡ thời điểm đọc Athena vì khác dấu chấm phẩy cuối câu SQL. Đã xác minh truy vấn thành công, ghi riêng trong `excluded` và loại cả hai nhánh của lượt này khỏi thống kê. Chỉ bỏ qua dấu kết thúc và khoảng trắng ngoài cùng khi so khớp SQL. Lượt chạy mới bình thường không cần khôi phục.
+
+### Cách ước tính USD
+
+Đối chiếu bảy đơn giá tại us-east-1 ngày 23/12/2026 bằng [AWS Price List](https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/index.json). Dùng bậc trả phí đầu tiên để so sánh trước hạn mức miễn phí.
+
+- [Athena](https://aws.amazon.com/athena/pricing/) tính 5 USD/TB, làm tròn lên MB và tối thiểu 10 MB mỗi truy vấn. Mô hình dùng 1 MB = 2²⁰ byte và 1 TB = 1.048.576 MB. Cộng một [S3 Standard PUT](https://aws.amazon.com/s3/pricing/) 0,000005 USD và một [Scheduler](https://aws.amazon.com/eventbridge/pricing/) 0,000001 USD.
+- [DynamoDB Standard](https://aws.amazon.com/dynamodb/pricing/on-demand/) tính 0,625 USD/triệu đơn vị ghi và 0,125 USD/triệu đơn vị đọc. Cộng lượng ghi Orders và lượng đọc, ghi Metrics mà SDK trả về. Tách lượt thăm dò của bộ đo ra khỏi chi phí xử lý.
+- [Lambda x86](https://aws.amazon.com/lambda/pricing/) tính 0,20 USD/triệu lượt gọi và 0,0000166667 USD/GB-giây. Nhân tổng Billed Duration theo giây với 0,25 GB.
+- Chưa tính lưu trữ, yêu cầu S3 khác, Glue, nhật ký, lần gọi không trả lượng tiêu thụ, khởi động, lượt bị loại và dọn dẹp. Cost Explorer lọc theo thẻ Project trong ngày chưa trả nhóm dịch vụ nào và đánh dấu dữ liệu tạm tính. Không suy ra chi phí bằng 0, cũng chưa thể phân bổ hóa đơn cho hai nhánh.
+
+### Tái lập
+
+Từ gốc repo với boto3, chạy `python -m unittest discover -s week2 -v` và `python week2/audit_paired.py` để kiểm tra ngoại tuyến. `python week2/verify_prices.py` truy vấn danh mục AWS công khai, có thể báo khác nếu giá thay đổi. Thử lại trên Lab đã cấp quyền với tệp trạng thái mới ngoài repo, chạy tuần tự và chờ log đến đủ trước khi đo.
+
+```sh
+python week2/lab.py setup --orders 1000 --state ../trial23.json
+python week2/lab.py events --strategy reuse_tx --wait-seconds 480 --state ../trial23.json
+python week2/lab.py paired --state ../trial23.json
+python week2/lab.py paired --state ../trial23.json
+python week2/lab.py paired --state ../trial23.json
+python week2/lab.py measure --state ../trial23.json
+python week2/audit_paired.py --state ../trial23.json --out ../paired23.json
+python week2/lab.py cleanup --state ../trial23.json
+```
+
+Chỉ dùng `recover` nếu lần thăm dò cặp đầu tiên bị lỡ và Athena đã chạy thành công. Lệnh này đánh dấu cặp bị loại, không tạo thời gian quan sát. Luôn dọn phiên sau khi đã lưu minh chứng, kể cả khi thử nghiệm bị gián đoạn.
+
 ## Ngày 22/12 · Đối chiếu CloudWatch với log Lambda
 
 Chạy một lượt `reuse_tx` với 1.000 đơn và 2.300 sự kiện ở us-east-1. DynamoDB khớp 6/6 nhóm với kết quả chuẩn. Sau khi nạp xong trong 4,906 giây, ứng dụng tiếp tục thăm dò. Tổng thời gian từ đầu phát đến khi đọc đúng sáu nhóm là 195,781 giây, bao gồm cả giai đoạn chờ kết nối mới bắt đầu xử lý. Thời gian này khác với thời gian chạy của từng lời gọi Lambda.

@@ -16,6 +16,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("action", choices=["setup","batch","schedule","poll","events","paired","recover","measure","cleanup"])
 parser.add_argument("--state", type=Path, required=True)
 parser.add_argument("--stack", default="Report870-Week1-24110052")
+parser.add_argument("--week3", action="store_true", help="Set up isolated mixed-size pairs")
 parser.add_argument("--orders", type=int, choices=SIZES, help="Set at setup, then read from state")
 parser.add_argument("--strategy", choices=("baseline", "reuse_tx"), help="Retry strategy for events")
 parser.add_argument("--wait-seconds", type=int, choices=range(30, 541), metavar="30..540",
@@ -42,12 +43,20 @@ bucket = out["RawPath"].split("/")[2]
 if args.action == "setup":
     assert not args.state.exists()
     start = int(time.time()*1000)
-    state = dict(name="report870-w2-"+str(start//1000), stack=stack["StackId"],
+    prefix = "report870-w3-" if args.week3 else "report870-w2-"
+    state = dict(name=prefix+str(start//1000), stack=stack["StackId"],
                  start=start, order_count=args.orders or 1000, batches=[], runs=[])
 else:
     state = json.loads(args.state.read_text())
     assert state["stack"] == stack["StackId"] and not state.get("cleaned")
+mixed = state["name"] == "report870-w3-" + str(state["start"]//1000)
+if args.week3 and args.action != "setup":
+    parser.error("--week3 applies only to setup")
+if mixed and args.action not in {"setup", "events", "paired", "measure", "cleanup"}:
+    parser.error("Unsupported mixed trial action")
 size = state.get("order_count", 1000)
+if mixed and args.action == "paired":
+    size = args.orders or size
 if args.orders is not None and size != args.orders:
     raise ValueError("Order count differs from the saved experiment")
 ROWS, EXPECTED = fixture(size)
@@ -133,7 +142,7 @@ def finish_query(qid, label, start, paired_run=False):
     cols = [[v["VarCharValue"] for v in row["Data"]] for row in rows[1:]]
     result = {d+"#"+c:list(map(int,vals[:4])) for d,c,*vals in cols}
     assert len(rows)==7 and result==EXPECTED
-    assert stats["DataScannedInBytes"] == state["bytes"]
+    assert stats["DataScannedInBytes"] == (len(json_lines(ROWS)) if mixed else state["bytes"])
     report = dict(label=label, id=qid, scanned=stats["DataScannedInBytes"],
         engine_ms=stats["EngineExecutionTimeInMillis"], total_ms=stats["TotalExecutionTimeInMillis"],
         submit=status["SubmissionDateTime"].isoformat(),end=status["CompletionDateTime"].isoformat(),
@@ -263,9 +272,10 @@ def measure():
         stats = {k:sum(p.get(k,0) for p in payloads) for k in ("records","reads","writes","conflicts","batch_gets","reused","stale")}
         stats.update(chunks=len(payloads),calls=len(billed),billed_ms=sum(billed),errors=sum("[ERROR]" in m for m in messages))
         run["usage"] = stats
-        run["final_match"] = read_totals(run["run"])[0]==EXPECTED
+        sample, reference = fixture(run["orders"]) if mixed and "orders" in run else (ROWS, EXPECTED)
+        run["final_match"] = read_totals(run["run"])[0] == reference
         if "observed_ms" in run:
-            assert run["final_match"] and stats["records"]==len(ROWS) and stats["calls"]>0
+            assert run["final_match"] and stats["records"]==len(sample) and stats["calls"]>0
         print(run["run"],stats,run["final_match"])
     save()
 
@@ -310,7 +320,11 @@ def recover():
 def paired():
     # One warm-up run, then one fresh S3 key, scheduler and event range per pair.
     idx = len(state["runs"]) + 1
-    assert size == 1000 and 2 <= idx <= 4 + sum("excluded" in x for x in state["batches"]) and len(state["batches"]) == idx - 2
+    assert len(state["batches"]) == idx - 2
+    if mixed:
+        assert 2 <= idx <= 7 and size in SIZES
+    else:
+        assert size == 1000 and 2 <= idx <= 4 + sum("excluded" in x for x in state["batches"])
     assert all(r["strategy"] == "reuse_tx" and "observed_ms" in r for r in state["runs"])
     assert fn.get_event_source_mapping(UUID=state["uuid"])["State"] == "Enabled"
     pairs = state.setdefault("pairs", [])
@@ -323,7 +337,7 @@ def paired():
     requests = [{"PutRequest": {"Item": {k: dump(v) for k, v in dict(row, strategy="reuse_tx").items()}}}
                 for row in rows]
     data = json_lines(ROWS)
-    assert len(data) == state["bytes"] and not read_totals(run)[0]
+    assert (mixed or len(data) == state["bytes"]) and not read_totals(run)[0]
     dest = pair_key(idx)
     assert not s3.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]
     params = paired_query(label, dest)
@@ -331,6 +345,8 @@ def paired():
     if target.timestamp() - time.time() < 40:
         target += timedelta(minutes=1)
     pair = dict(index=idx, target=target.isoformat())
+    if mixed:
+        pair["orders"] = size
     pairs.append(pair)
     save()
     sched.create_schedule(
@@ -377,6 +393,8 @@ def paired():
         raise RuntimeError("Stream result timeout")
 
     test = dict(run=run, base=base, strategy="reuse_tx")
+    if mixed:
+        test["orders"] = size
     state["runs"].append(test)
     save()
     time.sleep(max(0, target.timestamp() - time.time() - 20))
@@ -398,7 +416,7 @@ def paired():
 
 def clean_pairs():
     for idx, pair in enumerate(state.get("pairs", []), 2):
-        assert pair["index"] == idx and 2 <= idx <= 5
+        assert pair["index"] == idx and 2 <= idx <= (7 if mixed else 5)
         dest = pair_key(idx)
         label = name + f"-pair{idx}"
         try:
@@ -408,14 +426,15 @@ def clean_pairs():
         except sched.exceptions.ResourceNotFoundException:
             pass
         if s3.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]:
-            assert s3.get_object(Bucket=bucket, Key=dest)["Body"].read() == json_lines(ROWS)
+            sample = fixture(pair["orders"])[0] if mixed else ROWS
+            assert s3.get_object(Bucket=bucket, Key=dest)["Body"].read() == json_lines(sample)
             s3.delete_object(Bucket=bucket, Key=dest)
         assert not s3.list_objects_v2(Bucket=bucket, Prefix=dest)["KeyCount"]
 
 
 def cleanup():
     # Only the resources and keys of the selected trial, never the week 1 stack.
-    assert name == "report870-w2-"+str(state["start"]//1000)
+    assert mixed or name == "report870-w2-"+str(state["start"]//1000)
     clean_pairs()
     if state.get("scheduled"):
         try:

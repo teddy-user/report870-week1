@@ -1,5 +1,8 @@
 # Đề tài 870 · Báo cáo đơn hàng theo lô và theo sự kiện
 
+- [Tuần 3 – Đo lặp 1.000 và 10.000 đơn, kiểm tra cấu hình, theo dõi CloudWatch](week3/README.md)
+- [Tuần 2 – Tích hợp hai nhánh trên AWS và so sánh từ cùng mốc phát](week2/README.md)
+
 Tuần 1 kiểm tra xem hai cách xử lý có trả về cùng kết quả khi nhận sự kiện trùng hoặc sai thứ tự hay không. Dữ liệu là giả lập. Các lệnh kiểm thử dưới đây chạy trên máy và không gọi AWS.
 
 ## Tái lập kết quả trang 2 của báo cáo

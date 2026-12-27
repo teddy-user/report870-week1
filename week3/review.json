@@ -1,0 +1,34 @@
+{
+  "observed": "2026-12-27T11:00:15.145486+00:00",
+  "controls": {
+    "region": "us-east-1",
+    "lab_role": true,
+    "tags": true,
+    "mapping": "Enabled",
+    "source_matches": true,
+    "target_matches": true,
+    "only_trial": true,
+    "max_retries": 3,
+    "max_age_seconds": 600,
+    "s3_block": {
+      "BlockPublicAcls": true,
+      "IgnorePublicAcls": true,
+      "BlockPublicPolicy": true,
+      "RestrictPublicBuckets": true
+    },
+    "s3_encryption": "AES256",
+    "scheduler_trust": true,
+    "managed_policies": 7,
+    "inline_policies": 0
+  },
+  "billing": {
+    "period": {
+      "Start": "2026-12-27",
+      "End": "2026-12-28"
+    },
+    "filter": "Project",
+    "estimated": true,
+    "services": {},
+    "more": false
+  }
+}

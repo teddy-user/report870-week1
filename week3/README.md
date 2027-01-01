@@ -75,3 +75,60 @@ python week2/lab.py cleanup --state ../trial27.json
 ## Phạm vi ngày 27
 
 Cảnh báo theo dõi Errors của đúng một Lambda theo chu kỳ 60 giây. Xem [lịch sử cảnh báo](baseline.json) từ chưa đủ dữ liệu sang OK. Việc thử lỗi thật và kiểm tra phục hồi được tách sang phiên sau để không làm sai thống kê độ trễ. Không đặt trạng thái thủ công.
+
+## Kiểm tra cảnh báo trong phiên riêng ngày 01/01/2027
+
+Phiên 28-29/12 dừng trước bước thử lỗi. Ngày 01/01 sử dụng một Lambda khác với ngày đo tải. Không trộn lỗi thử nghiệm vào bốn lượt đối chứng. Các lệnh kiểm tra ngoại tuyến bên dưới dùng Python 3.11 và boto3. Chạy từ thư mục gốc, không cần tài khoản AWS.
+
+```sh
+python -m unittest discover -s week2
+python -m unittest discover -s week3
+python week3/audit.py
+python week3/alarm_audit.py
+```
+
+### Tái lập trong Learner Lab
+
+Chỉ chạy khi được cấp quyền trên stack của đề tài tại us-east-1. Có phát sinh phí. Dùng cấu hình AWS tạm ngoài Git. Đảm bảo Orders không có mapping khác và chọn tệp trạng thái mới. Kiểm tra kết quả mỗi lệnh trước khi tiếp tục. Sau mỗi lệnh gọi Lambda, chạy lại **check** để đợi trạng thái tương ứng. Không lặp lệnh gọi Lambda khi dữ liệu giám sát chưa về.
+
+```sh
+python week2/lab.py setup --week3 --state ../monitor.json
+python week3/control.py create --state ../monitor.json
+python week3/control.py ok --state ../monitor.json
+# Wait for OK
+python week3/control.py check --state ../monitor.json
+python week3/control.py error --state ../monitor.json
+# Wait for ALARM
+python week3/control.py check --state ../monitor.json
+python week3/control.py ok --state ../monitor.json
+# Wait for OK
+python week3/control.py check --state ../monitor.json
+python week3/control.py history --state ../monitor.json
+python week3/alarm_audit.py --state ../monitor.json --out ../observations.json
+python week3/cost_day.py 2026-12-27
+```
+
+Gọi trực tiếp Lambda với `{"Records":[]}`, rồi `{}`, rồi `{"Records":[]}`. Hai lượt hợp lệ trả về 0 nhóm. Lượt giữa thiếu trường Records nên dừng trước khi ghi dữ liệu. Đây là phép thử cảnh báo cho hàm, chưa kiểm tra phát lại một lô bị lỗi trên Streams. Không dùng SetAlarmState. Cảnh báo theo đúng tên hàm, Errors/Sum trong 60 giây, một điểm từ 1 trở lên kích hoạt, không gửi thông báo.
+
+Nếu số liệu chưa đủ, đợi và đọc lại bằng alarm_audit.py. Kiểm tra từng điểm Invocations, Errors, số dòng REPORT, lỗi KeyError và thứ tự lịch sử. Mỗi lần gọi phải rơi vào một phút riêng. Bộ kiểm tra sẽ báo lỗi nếu thiếu dữ liệu hoặc có chuyển trạng thái ngoài dự kiến. Giữ log và ảnh để điều tra trước khi dọn.
+
+Luôn dọn bằng đúng trạng thái của phiên ngay cả khi phép thử dở dang. Gỡ stack giám sát nếu đã tạo, sau đó gỡ tài nguyên thử. Không xóa stack tuần 1.
+
+```sh
+python week3/control.py remove --state ../monitor.json
+python week2/lab.py cleanup --state ../monitor.json
+```
+
+### Kết quả kiểm tra lại
+
+[Minh chứng đã lược thông tin tài khoản](alarm_run.json) ghi ba dòng REPORT, một KeyError liên quan đến Records và ba phút có dữ liệu. Trạng thái cập nhật theo đồng hồ AWS, giờ Việt Nam bằng UTC cộng 7 giờ.
+
+| Lượt thử | REPORT (UTC) | Errors | Trạng thái | Mốc chuyển (UTC) | Từ REPORT (s) |
+|---|---|---:|---|---|---:|
+| Hợp lệ | 14:04:37.626 | 0 | OK | 14:05:33.968 | 56,342 |
+| Thiếu Records | 14:05:53.996 | 1 | ALARM | 14:07:33.967 | 99,971 |
+| Hợp lệ | 14:07:54.198 | 0 | OK | 14:09:33.969 | 99,771 |
+
+Khoảng 120,002 giây ở ALARM bao gồm cả thời gian đợi đến lượt gọi phục hồi. Chu kỳ đánh giá 60 giây không bảo đảm trạng thái đổi trong 60 giây kể từ khi hàm trả kết quả. Các khoảng này không đo thời gian thực thi Lambda hay thời gian chuyển thông báo tới người dùng.
+
+[Cost Explorer kiểm tra lại ngày 01/01](cost_recheck.json) vẫn không có nhóm SERVICE cho ngày UTC 27/12 theo thẻ Project, Estimated=true. Yêu cầu liệt kê thẻ phân bổ phí trả AccessDeniedException. Chưa xác định thẻ có được kích hoạt hay không. Ngay cả khi có nhóm dịch vụ, cả hai nhánh đều dùng chung thẻ và chi phí thử, dọn, khởi động có thể cùng xuất hiện trong ngày. Giữ ước tính theo lượng sử dụng ở bảng trên, không xem kết quả rỗng là hóa đơn 0 USD.

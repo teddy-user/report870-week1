@@ -1,0 +1,11 @@
+{
+  "period": {
+    "Start": "2026-12-27",
+    "End": "2026-12-28"
+  },
+  "filter": "Project",
+  "observed": "2027-01-01T14:04:59.654076+00:00",
+  "tag_check": "AccessDeniedException",
+  "estimated": true,
+  "services": {}
+}
